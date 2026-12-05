@@ -1,7 +1,7 @@
 cask "app-freezer" do
   # version and sha256 are updated by .github/workflows/release.yml on each release.
-  version "1.2.0"
-  sha256 "e89b13b9a4f17970333e5485817f80374e6d5768f54143da5102e5fb66d69e46"
+  version "1.3.0"
+  sha256 "d0657cab9dc90da27e2317a72c73959a773224c622b1ebb4be5065bfaf989238"
 
   url "https://github.com/yurishevtsov/app-freezer/releases/download/v#{version}/AppFreezer.zip"
   name "AppFreezer"
