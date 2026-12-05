@@ -35,6 +35,38 @@ func allProcessPaths() -> [(pid: pid_t, path: String)] {
     return result
 }
 
+/// Memory of one process, in bytes.
+struct MemoryUsage: Equatable {
+    /// Physical footprint: what Activity Monitor's "Memory" column shows.
+    /// Counts private resident pages plus the process's compressed and
+    /// swapped pages, so it is the best single "how much does this cost" number.
+    var footprint: UInt64 = 0
+    /// Pages actually in RAM right now (RSS).
+    var resident: UInt64 = 0
+
+    static func + (a: MemoryUsage, b: MemoryUsage) -> MemoryUsage {
+        MemoryUsage(footprint: a.footprint + b.footprint, resident: a.resident + b.resident)
+    }
+}
+
+/// Reads memory use from the kernel; works for stopped processes too.
+func memoryUsage(_ pid: pid_t) -> MemoryUsage? {
+    var usage = rusage_info_v4()
+    let rc = withUnsafeMutablePointer(to: &usage) {
+        $0.withMemoryRebound(to: (rusage_info_t?).self, capacity: 1) {
+            proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+        }
+    }
+    guard rc == 0 else { return nil }
+    return MemoryUsage(footprint: usage.ri_phys_footprint, resident: usage.ri_resident_size)
+}
+
+func formatBytes(_ bytes: UInt64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .memory
+    return formatter.string(fromByteCount: Int64(bytes))
+}
+
 // MARK: - Appearance
 
 enum Appearance: String, CaseIterable, Identifiable {
@@ -57,6 +89,18 @@ enum Appearance: String, CaseIterable, Identifiable {
     }
 }
 
+enum SortOrder: String, CaseIterable, Identifiable {
+    case name, memory
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var icon: String {
+        switch self {
+        case .name: "textformat.abc"
+        case .memory: "memorychip"
+        }
+    }
+}
+
 // MARK: - Model
 
 struct AppRow: Identifiable {
@@ -64,8 +108,10 @@ struct AppRow: Identifiable {
     let name: String
     let icon: NSImage?
     let menuIcon: NSImage?
+    let bundlePath: String?  // resolved .app path; nil for apps without a bundle
     let pids: [pid_t]        // main process + helpers inside the bundle
     let paused: Bool
+    let memory: MemoryUsage? // main process + helpers; nil until first sample
 }
 
 final class Model: ObservableObject {
@@ -81,11 +127,24 @@ final class Model: ObservableObject {
             applyAppearance()
         }
     }
+    @Published var sortOrder = SortOrder(rawValue: UserDefaults.standard.string(forKey: "sortOrder") ?? "") ?? .name {
+        didSet {
+            UserDefaults.standard.set(sortOrder.rawValue, forKey: "sortOrder")
+            apps = sorted(apps)
+        }
+    }
     /// PIDs this app paused; resumed automatically when AppFreezer quits.
     private var pausedByUs = Set<pid_t>()
     private var timer: Timer?
+    /// Memory is sampled every `memoryInterval` seconds (and when AppFreezer
+    /// becomes active), not on every 2 s refresh: it is a syscall per process.
+    private let memoryInterval: TimeInterval = 10
+    private var memoryByPid: [pid_t: MemoryUsage] = [:]
+    private var lastMemorySample = Date.distantPast
+    private var observers: [NSObjectProtocol] = []
 
     var pausedCount: Int { apps.filter(\.paused).count }
+    var totalMemory: MemoryUsage { apps.compactMap(\.memory).reduce(MemoryUsage(), +) }
 
     init() {
         refresh()
@@ -93,37 +152,65 @@ final class Model: ObservableObject {
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        // Fresh numbers whenever the user comes back to the window.
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.refresh(sampleMemory: true) })
     }
 
     func applyAppearance() {
         NSApp.appearance = appearance.nsAppearance
     }
 
-    func refresh() {
+    func refresh(sampleMemory: Bool = false) {
         let me = ProcessInfo.processInfo.processIdentifier
         let processes = allProcessPaths()
-        apps = NSWorkspace.shared.runningApplications
+        let sampleMemory = sampleMemory || Date().timeIntervalSince(lastMemorySample) >= memoryInterval
+        if sampleMemory { lastMemorySample = Date() }
+        var memoryByPid = sampleMemory ? [:] : self.memoryByPid
+        let rows = NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && $0.processIdentifier != me }
-            .map { app in
+            .map { app -> AppRow in
                 let pid = app.processIdentifier
-                var pids = [pid]
-                if let bundle = app.bundleURL?.resolvingSymlinksInPath().path {
-                    let prefix = bundle + "/"
-                    pids += processes.filter { $0.pid != pid && $0.pid != me && $0.path.hasPrefix(prefix) }
-                        .map(\.pid)
-                }
+                let bundle = app.bundleURL?.resolvingSymlinksInPath().path
+                let pids = [pid] + helperPids(of: bundle, main: pid, in: processes)
                 let menuIcon = app.icon?.copy() as? NSImage
                 menuIcon?.size = NSSize(width: 16, height: 16)
+                var memory: MemoryUsage?
+                for pid in pids {
+                    if sampleMemory { memoryByPid[pid] = memoryUsage(pid) }
+                    if let usage = memoryByPid[pid] { memory = (memory ?? MemoryUsage()) + usage }
+                }
                 return AppRow(id: pid,
                               name: app.localizedName ?? "pid \(pid)",
                               icon: app.icon,
                               menuIcon: menuIcon,
+                              bundlePath: bundle,
                               pids: pids,
-                              paused: isStopped(pid))
+                              paused: isStopped(pid),
+                              memory: memory)
             }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        apps = sorted(rows)
+        self.memoryByPid = memoryByPid
         let alive = Set(apps.flatMap(\.pids))
         pausedByUs.formIntersection(alive)
+    }
+
+    /// Every process running from inside the app bundle, except the main one.
+    private func helperPids(of bundle: String?, main: pid_t, in processes: [(pid: pid_t, path: String)]) -> [pid_t] {
+        guard let bundle else { return [] }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let prefix = bundle + "/"
+        return processes.filter { $0.pid != main && $0.pid != me && $0.path.hasPrefix(prefix) }.map(\.pid)
+    }
+
+    private func sorted(_ rows: [AppRow]) -> [AppRow] {
+        rows.sorted {
+            if sortOrder == .memory, $0.memory?.footprint != $1.memory?.footprint {
+                return ($0.memory?.footprint ?? 0) > ($1.memory?.footprint ?? 0)
+            }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
     }
 
     func setHover(_ id: pid_t, _ inside: Bool) {
@@ -131,7 +218,9 @@ final class Model: ObservableObject {
     }
 
     func toggle(_ app: AppRow) {
-        app.paused ? resume(app) : pause(app)
+        // Decide from the kernel's state right now, not the last 2 s snapshot:
+        // the app may have been stopped or continued from Terminal in between.
+        isStopped(app.id) ? resume(app) : pause(app)
         refresh()
     }
 
@@ -148,22 +237,47 @@ final class Model: ObservableObject {
 
     private func pause(_ app: AppRow) {
         // Helpers first, then the main process.
-        for pid in app.pids.reversed() where kill(pid, SIGSTOP) == 0 {
-            pausedByUs.insert(pid)
+        var failure: Int32?
+        for pid in app.pids.reversed() {
+            if kill(pid, SIGSTOP) == 0 { pausedByUs.insert(pid) } else { failure = failure ?? errno }
         }
-        report(app, ok: isStopped(app.id))
+        report(app, failure, stillWrong: !isStopped(app.id))
     }
 
-    private func resume(_ app: AppRow) {
+    private func resume(_ app: AppRow, attempt: Int = 1) {
+        // Re-scan instead of trusting the snapshot: helpers spawned (or respawned)
+        // since the last refresh are stopped too, and one left behind keeps the
+        // app hung even though its main process got SIGCONT.
+        let pids = app.pids + helperPids(of: app.bundlePath, main: app.id, in: allProcessPaths())
+            .filter { !app.pids.contains($0) }
         // Main process first, so the app is never waiting on a frozen parent.
-        for pid in app.pids where kill(pid, SIGCONT) == 0 {
-            pausedByUs.remove(pid)
+        var failure: Int32?
+        for pid in pids {
+            if kill(pid, SIGCONT) == 0 { pausedByUs.remove(pid) } else { failure = failure ?? errno }
         }
-        report(app, ok: !isStopped(app.id))
+        // The kernel flips p_stat asynchronously; check a moment later and
+        // send SIGCONT again if the app is still stopped. A long-frozen app
+        // sometimes needs a second nudge.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            let stuck = isStopped(app.id)
+            if stuck, attempt < 3 {
+                resume(app, attempt: attempt + 1)
+            } else {
+                report(app, failure, stillWrong: stuck)
+                refresh()
+            }
+        }
     }
 
-    private func report(_ app: AppRow, ok: Bool) {
-        error = ok ? nil : "\(app.name): \(String(cString: strerror(errno)))"
+    private func report(_ app: AppRow, _ failure: Int32?, stillWrong: Bool) {
+        if let failure {
+            error = "\(app.name): \(String(cString: strerror(failure)))"
+        } else if stillWrong {
+            error = "\(app.name): still \(isStopped(app.id) ? "frozen" : "running"), try again"
+        } else {
+            error = nil
+        }
     }
 }
 
@@ -213,13 +327,23 @@ struct ContentView: View {
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("AppFreezer").font(.title3.bold())
-                    Text(model.pausedCount == 0
-                         ? "\(model.apps.count) apps running"
-                         : "\(model.pausedCount) of \(model.apps.count) apps frozen")
+                    Text(subtitle)
                         .font(.callout)
                         .foregroundStyle(model.pausedCount == 0 ? Color.secondary : Color.cyan)
                 }
                 Spacer()
+                Menu {
+                    Picker("Sort by", selection: $model.sortOrder) {
+                        ForEach(SortOrder.allCases) { Label($0.title, systemImage: $0.icon).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Sort by: \(model.sortOrder.title)")
                 Menu {
                     Picker("Appearance", selection: $model.appearance) {
                         ForEach(Appearance.allCases) { Label($0.title, systemImage: $0.icon).tag($0) }
@@ -242,7 +366,9 @@ struct ContentView: View {
             }
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search apps", text: $model.search).textFieldStyle(.plain)
+                TextField("Search apps", text: $model.search)
+                    .textFieldStyle(.plain)
+                    .onExitCommand { model.search = "" }
                 if !search.isEmpty {
                     Button { model.search = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -256,12 +382,39 @@ struct ContentView: View {
         }
         .padding(16)
     }
+
+    private var subtitle: String {
+        let apps = model.pausedCount == 0
+            ? "\(model.apps.count) apps running"
+            : "\(model.pausedCount) of \(model.apps.count) apps frozen"
+        let total = model.totalMemory.footprint
+        return total == 0 ? apps : "\(apps) · \(formatBytes(total))"
+    }
 }
 
 // MARK: - Shared pieces
 
 func processCount(_ app: AppRow) -> String {
     app.pids.count == 1 ? "1 process" : "\(app.pids.count) processes"
+}
+
+/// Card subtitle: "Frozen · 4 processes · 1.2 GB".
+func cardDetail(_ app: AppRow) -> String {
+    var parts = [processCount(app)]
+    if app.paused { parts.insert("Frozen", at: 0) }
+    if let memory = app.memory { parts.append(formatBytes(memory.footprint)) }
+    return parts.joined(separator: " · ")
+}
+
+/// Tooltip: what a click does, plus where the memory number comes from.
+func cardHelp(_ app: AppRow) -> String {
+    var lines = [app.paused ? "Click to resume \(app.name)" : "Click to freeze \(app.name)"]
+    if let memory = app.memory {
+        lines.append("Memory \(formatBytes(memory.footprint)) across \(processCount(app))"
+                     + " (footprint, as in Activity Monitor: includes compressed and swapped pages)")
+        lines.append("In RAM now: \(formatBytes(memory.resident))")
+    }
+    return lines.joined(separator: "\n")
 }
 
 struct AppIconView: View {
@@ -316,7 +469,7 @@ struct AppCard: View {
                 AppIconView(app: app, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(app.name).font(.callout.weight(.medium)).lineLimit(1)
-                    Text(app.paused ? "Frozen · \(processCount(app))" : processCount(app))
+                    Text(cardDetail(app))
                         .font(.caption)
                         .foregroundStyle(app.paused ? Color.cyan : Color.secondary)
                         .lineLimit(1)
@@ -332,7 +485,7 @@ struct AppCard: View {
         }
         .buttonStyle(.plain)
         .onHover { Model.shared.setHover(app.id, $0) }
-        .help(app.paused ? "Click to resume \(app.name)" : "Click to freeze \(app.name)")
+        .help(cardHelp(app))
         .animation(.easeOut(duration: 0.12), value: hovered)
     }
 
