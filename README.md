@@ -9,6 +9,11 @@ It is the same as `killall -STOP "App Name"` / `killall -CONT "App Name"`,
 plus the helpers (Chrome, Electron apps, and so on).
 
 - Two-column grid of running apps: click a card to freeze or resume it
+- Memory per app (main process plus helpers), and the total in the header.
+  The number is the physical footprint, the same as Activity Monitor's
+  "Memory" column: private pages in RAM plus compressed and swapped pages.
+  It refreshes every 10 seconds and whenever AppFreezer becomes active.
+- Sort by name or by memory (arrows icon in the window header)
 - Menu bar item (snowflake) with the same list
 - Shows apps frozen from Terminal too (reads the real process state)
 - Quitting AppFreezer resumes every app it froze
